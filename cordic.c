@@ -1,5 +1,5 @@
 // Fixed-point CORDIC sin/cos: Q2.30 int32_t outputs, 32-bit BAM angle input.
-// v02-k-scaled: initial vector pre-scaled by K_Q30; no quadrant fold yet.
+// v03-bam-fold: 1-branch BAM quadrant fold covering full [0, 360) deg.
 
 #include <stdint.h>
 
@@ -26,6 +26,10 @@ void cordic_sincos(uint32_t angle, int iterations, int32_t *out_cos, int32_t *ou
     if (iterations < 0) iterations = 0;
     if (iterations > CORDIC_MAX_ITER) iterations = CORDIC_MAX_ITER;
 
+    // Fold [90, 270) deg into [-90, +90) deg so z stays inside the ~99.88 deg reach.
+    uint32_t negate = (angle + 0x40000000u) >> 31;
+    if (negate) angle -= 0x80000000u;
+
     int32_t x = K_Q30;
     int32_t y = 0;
     int32_t z = (int32_t)angle;
@@ -44,6 +48,10 @@ void cordic_sincos(uint32_t angle, int iterations, int32_t *out_cos, int32_t *ou
         }
     }
 
+    if (negate) {
+        x = -x;
+        y = -y;
+    }
     if (out_cos) *out_cos = x;
     if (out_sin) *out_sin = y;
 }
@@ -57,55 +65,62 @@ void cordic_sincos(uint32_t angle, int iterations, int32_t *out_cos, int32_t *ou
 #define Q30_SCALE 1073741824.0
 #define TAU       6.28318530717958647692
 
-static uint32_t deg_to_bam(double deg) {
-    double t = fmod(deg, 360.0) / 360.0;
-    if (t < 0.0) t += 1.0;
-    return (uint32_t)llround(t * 4294967296.0);
+static const uint32_t boundary_angles[] = {
+    0x00000000u, 0x00000001u, 0x20000000u,
+    0x3FFFFFFFu, 0x40000000u, 0x40000001u,
+    0x7FFFFFFFu, 0x80000000u, 0x80000001u,
+    0xBFFFFFFFu, 0xC0000000u, 0xC0000001u,
+    0xFFFFFFFFu
+};
+
+static double bam_to_rad(uint32_t a) {
+    return (double)a * (TAU / 4294967296.0);
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--csv-gain") == 0) {
-        uint32_t a = deg_to_bam(30.0);
-        puts("N,x_q30,y_q30,radius,rad_err");
-        for (int n = 0; n <= CORDIC_MAX_ITER; n++) {
-            int32_t c = 0, s = 0;
-            cordic_sincos(a, n, &c, &s);
-            double r = hypot((double)c / Q30_SCALE, (double)s / Q30_SCALE);
-            printf("%d,%d,%d,%.10f,%.10e\n", n, c, s, r, fabs(r - 1.0));
-        }
-        return 0;
-    }
-
     if (argc == 2 && strcmp(argv[1], "--csv-angles") == 0) {
-        puts("angle_deg,cos_f,sin_f,radius,cos_err,sin_err");
-        for (int deg = -180; deg <= 180; deg++) {
-            uint32_t a = deg_to_bam((double)deg);
-            double rad = (double)a * (TAU / 4294967296.0);
+        puts("angle_u32,angle_deg,cos_f,sin_f,cos_err,sin_err,rad_err");
+        for (uint32_t k = 0; k < 360; k++) {
+            uint32_t a = (uint32_t)llround(((double)k / 360.0) * 4294967296.0);
+            double rad = bam_to_rad(a);
             int32_t c = 0, s = 0;
             cordic_sincos(a, CORDIC_MAX_ITER, &c, &s);
             double cf = (double)c / Q30_SCALE, sf = (double)s / Q30_SCALE;
-            printf("%d,%.10f,%.10f,%.10f,%.10e,%.10e\n",
-                   deg, cf, sf, hypot(cf, sf), fabs(cf - cos(rad)), fabs(sf - sin(rad)));
+            printf("0x%08X,%u,%.10f,%.10f,%.10e,%.10e,%.10e\n",
+                   a, k, cf, sf, fabs(cf - cos(rad)), fabs(sf - sin(rad)),
+                   fabs(hypot(cf, sf) - 1.0));
         }
         return 0;
     }
 
-    double max_rad = 0.0, max_val = 0.0;
-    for (int deg = -90; deg <= 90; deg++) {
-        uint32_t a = deg_to_bam((double)deg);
-        double rad = (double)a * (TAU / 4294967296.0);
+    double max_err = 0.0, max_rad = 0.0;
+    for (size_t i = 0; i < sizeof(boundary_angles) / sizeof(boundary_angles[0]); i++) {
+        uint32_t a = boundary_angles[i];
+        double rad = bam_to_rad(a);
         int32_t c = 0, s = 0;
         cordic_sincos(a, CORDIC_MAX_ITER, &c, &s);
         double cf = (double)c / Q30_SCALE, sf = (double)s / Q30_SCALE;
+        double ce = fabs(cf - cos(rad)), se = fabs(sf - sin(rad));
+        max_err = fmax(max_err, fmax(ce, se));
         max_rad = fmax(max_rad, fabs(hypot(cf, sf) - 1.0));
-        max_val = fmax(max_val, fmax(fabs(cf - cos(rad)), fabs(sf - sin(rad))));
+        printf("  0x%08X  cos=%+11d (%.3e)  sin=%+11d (%.3e)\n", a, c, ce, s, se);
     }
 
-    if (max_rad > 5e-8 || max_val > 5e-8) {
-        fprintf(stderr, "FAIL: [-90,+90] max_rad=%.3e max_val=%.3e\n", max_rad, max_val);
+    for (uint32_t k = 0; k < 4096; k++) {
+        uint32_t a = k << 20;
+        double rad = bam_to_rad(a);
+        int32_t c = 0, s = 0;
+        cordic_sincos(a, CORDIC_MAX_ITER, &c, &s);
+        double cf = (double)c / Q30_SCALE, sf = (double)s / Q30_SCALE;
+        max_err = fmax(max_err, fmax(fabs(cf - cos(rad)), fabs(sf - sin(rad))));
+        max_rad = fmax(max_rad, fabs(hypot(cf, sf) - 1.0));
+    }
+
+    if (max_err > 5e-8 || max_rad > 5e-8) {
+        fprintf(stderr, "FAIL: max_err=%.3e max_rad=%.3e\n", max_err, max_rad);
         return 1;
     }
-    printf("v02-k-scaled: [-90,+90] deg max_rad=%.3e max_val=%.3e\n", max_rad, max_val);
+    printf("v03-bam-fold: full [0,360) deg max_err=%.3e max_rad=%.3e\n", max_err, max_rad);
     return 0;
 }
 
