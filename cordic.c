@@ -1,5 +1,5 @@
 // Fixed-point CORDIC sin/cos: Q2.30 int32_t outputs, 32-bit BAM angle input.
-// v01-naive-no-k: unscaled (1, 0) start, no quadrant fold, unrounded shifts.
+// v02-k-scaled: initial vector pre-scaled by K_Q30; no quadrant fold yet.
 
 #include <stdint.h>
 
@@ -8,9 +8,8 @@
 _Static_assert((int32_t)0xFFFFFFFFu == -1, "need two's complement");
 _Static_assert(((int32_t)-1 >> 1) == -1, "need arithmetic right shift");
 
-// Q2.30 unity; unscaled gain A_inf ~= 1.64676 fits inside int32_t's [-2, 2) range.
-#define CORDIC_ONE      ((int32_t)(1u << 30))
 #define CORDIC_MAX_ITER 30
+#define K_Q30           ((int32_t)0x26DD3B6A) // round(2^30 / prod(sqrt(1 + 2^-2i)))
 
 static const int32_t atan_lut[CORDIC_MAX_ITER] = {
     0x20000000, 0x12E4051E, 0x09FB385B, 0x051111D4,
@@ -27,7 +26,7 @@ void cordic_sincos(uint32_t angle, int iterations, int32_t *out_cos, int32_t *ou
     if (iterations < 0) iterations = 0;
     if (iterations > CORDIC_MAX_ITER) iterations = CORDIC_MAX_ITER;
 
-    int32_t x = CORDIC_ONE;
+    int32_t x = K_Q30;
     int32_t y = 0;
     int32_t z = (int32_t)angle;
 
@@ -56,7 +55,7 @@ void cordic_sincos(uint32_t angle, int iterations, int32_t *out_cos, int32_t *ou
 #include <string.h>
 
 #define Q30_SCALE 1073741824.0
-#define PI_D      3.14159265358979323846
+#define TAU       6.28318530717958647692
 
 static uint32_t deg_to_bam(double deg) {
     double t = fmod(deg, 360.0) / 360.0;
@@ -64,57 +63,49 @@ static uint32_t deg_to_bam(double deg) {
     return (uint32_t)llround(t * 4294967296.0);
 }
 
-static double expected_gain(int n) {
-    double g = 1.0;
-    for (int i = 0; i < n; i++) g *= hypot(1.0, ldexp(1.0, -i));
-    return g;
-}
-
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--csv-gain") == 0) {
         uint32_t a = deg_to_bam(30.0);
-        puts("N,x_q30,y_q30,radius,expected_gain");
+        puts("N,x_q30,y_q30,radius,rad_err");
         for (int n = 0; n <= CORDIC_MAX_ITER; n++) {
             int32_t c = 0, s = 0;
             cordic_sincos(a, n, &c, &s);
             double r = hypot((double)c / Q30_SCALE, (double)s / Q30_SCALE);
-            printf("%d,%d,%d,%.10f,%.10f\n", n, c, s, r, expected_gain(n));
+            printf("%d,%d,%d,%.10f,%.10e\n", n, c, s, r, fabs(r - 1.0));
         }
         return 0;
     }
 
     if (argc == 2 && strcmp(argv[1], "--csv-angles") == 0) {
-        puts("angle_deg,cos_f,sin_f,radius,ref_cos,ref_sin,angle_err_deg");
-        for (int deg = 0; deg <= 180; deg++) {
+        puts("angle_deg,cos_f,sin_f,radius,cos_err,sin_err");
+        for (int deg = -180; deg <= 180; deg++) {
+            uint32_t a = deg_to_bam((double)deg);
+            double rad = (double)a * (TAU / 4294967296.0);
             int32_t c = 0, s = 0;
-            cordic_sincos(deg_to_bam((double)deg), CORDIC_MAX_ITER, &c, &s);
+            cordic_sincos(a, CORDIC_MAX_ITER, &c, &s);
             double cf = (double)c / Q30_SCALE, sf = (double)s / Q30_SCALE;
-            double rad = (double)deg * PI_D / 180.0;
-            double got = atan2(sf, cf) * 180.0 / PI_D;
-            printf("%d,%.10f,%.10f,%.10f,%.10f,%.10f,%.6f\n",
-                   deg, cf, sf, hypot(cf, sf), cos(rad), sin(rad), got - (double)deg);
+            printf("%d,%.10f,%.10f,%.10f,%.10e,%.10e\n",
+                   deg, cf, sf, hypot(cf, sf), fabs(cf - cos(rad)), fabs(sf - sin(rad)));
         }
         return 0;
     }
 
-    double a30 = expected_gain(CORDIC_MAX_ITER);
-    int32_t c = 0, s = 0;
-    cordic_sincos(deg_to_bam(30.0), CORDIC_MAX_ITER, &c, &s);
-    double r30 = hypot((double)c / Q30_SCALE, (double)s / Q30_SCALE);
-    if (fabs(r30 - a30) > 1e-6) {
-        fprintf(stderr, "FAIL: r30=%.10f expected=%.10f\n", r30, a30);
-        return 1;
+    double max_rad = 0.0, max_val = 0.0;
+    for (int deg = -90; deg <= 90; deg++) {
+        uint32_t a = deg_to_bam((double)deg);
+        double rad = (double)a * (TAU / 4294967296.0);
+        int32_t c = 0, s = 0;
+        cordic_sincos(a, CORDIC_MAX_ITER, &c, &s);
+        double cf = (double)c / Q30_SCALE, sf = (double)s / Q30_SCALE;
+        max_rad = fmax(max_rad, fabs(hypot(cf, sf) - 1.0));
+        max_val = fmax(max_val, fmax(fabs(cf - cos(rad)), fabs(sf - sin(rad))));
     }
 
-    cordic_sincos(deg_to_bam(120.0), CORDIC_MAX_ITER, &c, &s);
-    double got120 = atan2((double)s, (double)c) * 180.0 / PI_D;
-    if (fabs(got120 - 120.0) < 15.0) {
-        fprintf(stderr, "FAIL: expected saturation at 120 deg, got %.4f\n", got120);
+    if (max_rad > 5e-8 || max_val > 5e-8) {
+        fprintf(stderr, "FAIL: [-90,+90] max_rad=%.3e max_val=%.3e\n", max_rad, max_val);
         return 1;
     }
-
-    printf("v01-naive-no-k: 30 deg radius=%.10f (A_30=%.10f), 120 deg saturates at %.4f deg\n",
-           r30, a30, got120);
+    printf("v02-k-scaled: [-90,+90] deg max_rad=%.3e max_val=%.3e\n", max_rad, max_val);
     return 0;
 }
 
